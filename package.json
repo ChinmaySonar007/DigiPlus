@@ -4,6 +4,7 @@
   "private": true,
   "description": "Streaming 5-min mobile network KPI pipeline, incident/sleeping-cell detector, and NOC console",
   "scripts": {
+    "test": "node --test \"backend/test/*.test.js\"",
     "pipeline": "node backend/src/benchmark.js",
     "late": "node backend/src/benchmark.js --late",
     "benchmark": "node backend/src/benchmark.js --compare",
