@@ -4,6 +4,7 @@ import path from 'node:path';
 import {
   BASELINE_CACHE_PATH,
   CELLS_CSV_PATH,
+  DATA_DIR,
   DAY2_START_SLOT,
   DEFAULT_PORT,
   DEFAULT_WORKERS,
@@ -11,6 +12,7 @@ import {
   FRONTEND_DIST_DIR,
   HANDOVER_REF,
   INTERVAL_MS,
+  KPI_CSV_PATH,
   LATE_KPI_CSV_PATH,
   MAINTENANCE_CSV_PATH,
   MIN_INCIDENT_INTERVALS,
@@ -122,6 +124,84 @@ function getCellSeries(cellId) {
   };
 }
 
+const ALLOWED_UPLOAD_FILES = {
+  'kpi_5min.csv': KPI_CSV_PATH,
+  'kpi_late.csv': LATE_KPI_CSV_PATH,
+  'cells.csv': CELLS_CSV_PATH,
+  'maintenance.csv': MAINTENANCE_CSV_PATH,
+};
+
+function getMissingRequiredCsvs() {
+  const missing = [];
+  if (!fs.existsSync(KPI_CSV_PATH)) missing.push('kpi_5min.csv');
+  if (!fs.existsSync(CELLS_CSV_PATH)) missing.push('cells.csv');
+  if (!fs.existsSync(MAINTENANCE_CSV_PATH)) missing.push('maintenance.csv');
+  return missing;
+}
+
+async function initializePipeline() {
+  const missing = getMissingRequiredCsvs();
+  if (missing.length > 0) {
+    pipelineState = null;
+    baselineAnswers = null;
+    baselineCounts = null;
+    return { ready: false, missingFiles: missing };
+  }
+
+  const cachedStore = loadStoreSnapshot(BASELINE_CACHE_PATH);
+  if (cachedStore) {
+    console.log('Loaded baseline snapshot from .cache/baseline-store.bin (skipped re-reading kpi_5min.csv)...');
+    const { cells, cellIndexById } = loadCells(CELLS_CSV_PATH);
+    const { windows: maintenanceWindows, bySite: maintenanceBySite } =
+      loadMaintenanceWindows(MAINTENANCE_CSV_PATH);
+    pipelineState = recomputeFromStore({
+      store: cachedStore,
+      cells,
+      cellIndexById,
+      maintenanceWindows,
+      maintenanceBySite,
+      minIncidentIntervals: 2,
+      workerCount: DEFAULT_WORKERS,
+    });
+  } else {
+    console.log(`Starting NOC-8061 streaming pipeline (${DEFAULT_WORKERS} workers)...`);
+    pipelineState = await runPipeline({
+      workerCount: DEFAULT_WORKERS,
+      minIncidentIntervals: 2,
+      saveSnapshot: true,
+    });
+  }
+
+  baselineAnswers = { ...pipelineState.summary.answers };
+  baselineCounts = { ...pipelineState.summary.counts };
+
+  if (fs.existsSync(LATE_KPI_CSV_PATH)) {
+    console.log('Applying incremental change request (kpi_late.csv + 3-interval incident rule)...');
+    const store = pipelineState._rawStore;
+    pipelineState = await applyLateFeed({
+      store,
+      cells: store.cells,
+      cellIndexById: store.cellIndexById,
+      maintenanceWindows: store.maintenanceWindows,
+      maintenanceBySite: store.maintenanceBySite,
+      lateKpiPath: LATE_KPI_CSV_PATH,
+      workerCount: DEFAULT_WORKERS,
+      minIncidentIntervals: MIN_INCIDENT_INTERVALS,
+    });
+  }
+
+  const { answers, performance: perf, lateIngest } = pipelineState.summary;
+  console.log(
+    `Ready (${perf.durationMs} ms) | Baseline A1=${baselineAnswers.A1_clean_readings}, A2=${baselineAnswers.A2_total_traffic_gb} GB, A3=${baselineAnswers.A3_unplanned_incidents}, A4=${baselineAnswers.A4_mean_prb_pct}%, A5=${baselineAnswers.A5_sleeping_cells}`
+  );
+  if (lateIngest?.applied) {
+    console.log(
+      `Change Request Applied (${lateIngest.rowsRead} late rows, ${lateIngest.gapsFilled} gaps filled, ${lateIngest.readingsReplaced} replaced) | A6=${answers.A6_total_traffic_gb} GB, A7=${answers.A7_unplanned_incidents}`
+    );
+  }
+  return { ready: true, missingFiles: [] };
+}
+
 async function handleRequest(req, res) {
   if (req.method === 'OPTIONS') {
     res.writeHead(204, {
@@ -137,9 +217,13 @@ async function handleRequest(req, res) {
   const pathname = reqUrl.pathname;
 
   if (pathname === '/api/health') {
+    const missingFiles = getMissingRequiredCsvs();
     sendJson(res, 200, {
-      status: 'ok',
+      status: pipelineState ? 'ok' : 'awaiting_data',
       ready: Boolean(pipelineState),
+      dataDir: DATA_DIR,
+      missingFiles,
+      hasLateFile: fs.existsSync(LATE_KPI_CSV_PATH),
       workers: DEFAULT_WORKERS,
       minIncidentIntervals: pipelineState?.summary?.minIncidentIntervals ?? MIN_INCIDENT_INTERVALS,
       lateApplied: Boolean(pipelineState?.summary?.lateIngest?.applied),
@@ -147,8 +231,49 @@ async function handleRequest(req, res) {
     return;
   }
 
+  if (pathname.startsWith('/api/upload/') && req.method === 'POST') {
+    const filename = decodeURIComponent(pathname.slice('/api/upload/'.length));
+    const targetPath = ALLOWED_UPLOAD_FILES[filename];
+    if (!targetPath) {
+      sendJson(res, 400, { error: `Unsupported filename: ${filename}` });
+      return;
+    }
+    fs.mkdirSync(path.dirname(targetPath), { recursive: true });
+    let bytesReceived = 0;
+    await new Promise((resolve, reject) => {
+      const ws = fs.createWriteStream(targetPath);
+      req.on('data', (chunk) => {
+        bytesReceived += chunk.length;
+      });
+      req.on('error', reject);
+      ws.on('error', reject);
+      ws.on('finish', resolve);
+      req.pipe(ws);
+    });
+    sendJson(res, 200, { uploaded: filename, bytesReceived, dataDir: DATA_DIR });
+    return;
+  }
+
+  if (pathname === '/api/reload' && req.method === 'POST') {
+    const status = await initializePipeline();
+    sendJson(res, status.ready ? 200 : 400, status);
+    return;
+  }
+
+  if (!pathname.startsWith('/api/')) {
+    if (serveStaticFile(res, pathname)) return;
+    sendJson(res, 404, {
+      error: 'Not found. Build frontend or run Vite dev server for UI.',
+    });
+    return;
+  }
+
   if (!pipelineState) {
-    sendJson(res, 503, { error: 'Pipeline is still initializing' });
+    sendJson(res, 503, {
+      error: 'Awaiting dataset CSV files',
+      dataDir: DATA_DIR,
+      missingFiles: getMissingRequiredCsvs(),
+    });
     return;
   }
 
@@ -308,68 +433,14 @@ async function handleRequest(req, res) {
     return;
   }
 
-  if (pathname.startsWith('/api/')) {
-    sendJson(res, 404, { error: `Unknown API route: ${pathname}` });
-    return;
-  }
-
-  if (serveStaticFile(res, pathname)) return;
-
-  sendJson(res, 404, {
-    error: 'Not found. Build frontend or run Vite dev server for UI.',
-  });
+  sendJson(res, 404, { error: `Unknown API route: ${pathname}` });
 }
 
 async function start() {
-  const cachedStore = loadStoreSnapshot(BASELINE_CACHE_PATH);
-  if (cachedStore) {
-    console.log('Loaded baseline snapshot from .cache/baseline-store.bin (skipped re-reading kpi_5min.csv)...');
-    const { cells, cellIndexById } = loadCells(CELLS_CSV_PATH);
-    const { windows: maintenanceWindows, bySite: maintenanceBySite } =
-      loadMaintenanceWindows(MAINTENANCE_CSV_PATH);
-    pipelineState = recomputeFromStore({
-      store: cachedStore,
-      cells,
-      cellIndexById,
-      maintenanceWindows,
-      maintenanceBySite,
-      minIncidentIntervals: 2,
-      workerCount: DEFAULT_WORKERS,
-    });
-  } else {
-    console.log(`Starting NOC-8061 streaming pipeline (${DEFAULT_WORKERS} workers)...`);
-    pipelineState = await runPipeline({
-      workerCount: DEFAULT_WORKERS,
-      minIncidentIntervals: 2,
-      saveSnapshot: true,
-    });
-  }
-
-  baselineAnswers = { ...pipelineState.summary.answers };
-  baselineCounts = { ...pipelineState.summary.counts };
-
-  if (fs.existsSync(LATE_KPI_CSV_PATH)) {
-    console.log('Applying incremental change request (kpi_late.csv + 3-interval incident rule)...');
-    const store = pipelineState._rawStore;
-    pipelineState = await applyLateFeed({
-      store,
-      cells: store.cells,
-      cellIndexById: store.cellIndexById,
-      maintenanceWindows: store.maintenanceWindows,
-      maintenanceBySite: store.maintenanceBySite,
-      lateKpiPath: LATE_KPI_CSV_PATH,
-      workerCount: DEFAULT_WORKERS,
-      minIncidentIntervals: MIN_INCIDENT_INTERVALS,
-    });
-  }
-
-  const { answers, performance: perf, lateIngest } = pipelineState.summary;
-  console.log(
-    `Ready (${perf.durationMs} ms) | Baseline A1=${baselineAnswers.A1_clean_readings}, A2=${baselineAnswers.A2_total_traffic_gb} GB, A3=${baselineAnswers.A3_unplanned_incidents}, A4=${baselineAnswers.A4_mean_prb_pct}%, A5=${baselineAnswers.A5_sleeping_cells}`
-  );
-  if (lateIngest?.applied) {
-    console.log(
-      `Change Request Applied (${lateIngest.rowsRead} late rows, ${lateIngest.gapsFilled} gaps filled, ${lateIngest.readingsReplaced} replaced) | A6=${answers.A6_total_traffic_gb} GB, A7=${answers.A7_unplanned_incidents}`
+  const initRes = await initializePipeline();
+  if (!initRes.ready) {
+    console.warn(
+      `Awaiting CSV files in ${DATA_DIR} (missing: ${initRes.missingFiles.join(', ')}). Upload via /api/upload/:filename or place them in ${DATA_DIR} and POST /api/reload.`
     );
   }
 

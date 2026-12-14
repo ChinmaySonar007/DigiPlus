@@ -14,8 +14,25 @@ async function fetchJsonParse(res) {
   return data;
 }
 
+export function getHealth() {
+  return fetchJson('/api/health');
+}
+
 export function getSummary() {
   return fetchJson('/api/summary');
+}
+
+export async function uploadCsvFile(filename, file) {
+  const res = await fetch(`${API_BASE}/api/upload/${encodeURIComponent(filename)}`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'text/csv' },
+    body: file,
+  });
+  return fetchJsonParse(res);
+}
+
+export function reloadPipeline() {
+  return fetchJson('/api/reload', { method: 'POST' });
 }
 
 export function getIncidents(params = {}) {

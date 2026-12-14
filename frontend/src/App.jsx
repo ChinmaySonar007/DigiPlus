@@ -1,10 +1,13 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
+  getHealth,
   getHeatmap,
   getIncidents,
   getSleeping,
   getSummary,
+  reloadPipeline,
   runBenchmarkCompare,
+  uploadCsvFile,
 } from './api.js';
 import CellDetailModal from './components/CellDetailModal.jsx';
 import HeatmapView from './components/HeatmapView.jsx';
@@ -90,6 +93,8 @@ export default function App() {
   const [benchmarkLoading, setBenchmarkLoading] = useState(false);
   const [selectedCellId, setSelectedCellId] = useState(null);
   const [error, setError] = useState(null);
+  const [healthInfo, setHealthInfo] = useState(null);
+  const [uploading, setUploading] = useState(false);
 
   // Global header filters & timezone
   const [searchQuery, setSearchQuery] = useState('');
@@ -98,17 +103,50 @@ export default function App() {
   const [clusterFilter, setClusterFilter] = useState('ALL');
   const [tz, setTz] = useState('UTC');
 
+  async function loadAllData() {
+    setError(null);
+    const health = await getHealth();
+    setHealthInfo(health);
+    if (!health.ready) return;
+    const [sumRes, incRes, hmRes, slpRes] = await Promise.all([
+      getSummary(),
+      getIncidents(),
+      getHeatmap(),
+      getSleeping(),
+    ]);
+    setSummary(sumRes);
+    setIncidentsData(incRes);
+    setHeatmap(hmRes);
+    setSleepingData(slpRes);
+    if (sumRes.benchmark) setBenchmark(sumRes.benchmark);
+  }
+
   useEffect(() => {
-    Promise.all([getSummary(), getIncidents(), getHeatmap(), getSleeping()])
-      .then(([sumRes, incRes, hmRes, slpRes]) => {
-        setSummary(sumRes);
-        setIncidentsData(incRes);
-        setHeatmap(hmRes);
-        setSleepingData(slpRes);
-        if (sumRes.benchmark) setBenchmark(sumRes.benchmark);
-      })
-      .catch((err) => setError(err.message));
+    loadAllData().catch((err) => setError(err.message));
   }, []);
+
+  async function handleCsvUpload(e) {
+    e.preventDefault();
+    const form = e.currentTarget;
+    const filesToSend = ['kpi_5min.csv', 'cells.csv', 'maintenance.csv', 'kpi_late.csv']
+      .map((name) => ({ name, file: form.elements[name]?.files?.[0] }))
+      .filter((item) => Boolean(item.file));
+
+    if (filesToSend.length === 0) return;
+    setUploading(true);
+    setError(null);
+    try {
+      for (const item of filesToSend) {
+        await uploadCsvFile(item.name, item.file);
+      }
+      await reloadPipeline();
+      await loadAllData();
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setUploading(false);
+    }
+  }
 
   const sites = useMemo(() => {
     if (!heatmap) return [];
@@ -252,7 +290,42 @@ export default function App() {
         <main className="page-container">
           {error && <div className="error-banner">API Error: {error}</div>}
 
-          {activeTab === 'overview' && (
+          {healthInfo && !healthInfo.ready ? (
+            <div className="card" style={{ maxWidth: 680 }}>
+              <div className="card-header">
+                <div>
+                  <h2 className="card-title">Cloud Dataset Initialization</h2>
+                  <p className="card-sub">
+                    Server is live, waiting for gitignored CSV files in <code className="mono">{healthInfo.dataDir}</code> (missing: <strong className="mono">{healthInfo.missingFiles?.join(', ')}</strong>).
+                  </p>
+                </div>
+              </div>
+              <form onSubmit={handleCsvUpload} style={{ display: 'flex', flexDirection: 'column', gap: 12, marginTop: 10 }}>
+                <label style={{ fontSize: 12.5 }}>
+                  <strong>kpi_5min.csv</strong> (required): <input type="file" name="kpi_5min.csv" accept=".csv" />
+                </label>
+                <label style={{ fontSize: 12.5 }}>
+                  <strong>cells.csv</strong> (required): <input type="file" name="cells.csv" accept=".csv" />
+                </label>
+                <label style={{ fontSize: 12.5 }}>
+                  <strong>maintenance.csv</strong> (required): <input type="file" name="maintenance.csv" accept=".csv" />
+                </label>
+                <label style={{ fontSize: 12.5 }}>
+                  <strong>kpi_late.csv</strong> (optional change request): <input type="file" name="kpi_late.csv" accept=".csv" />
+                </label>
+                <div style={{ display: 'flex', gap: 10 }}>
+                  <button type="submit" className="btn-outline" disabled={uploading}>
+                    {uploading ? 'Streaming CSVs & Running Pipeline...' : 'Upload CSVs & Start Pipeline'}
+                  </button>
+                  <button type="button" className="btn-outline" onClick={() => reloadPipeline().then(loadAllData).catch((err) => setError(err.message))}>
+                    Reload from Disk
+                  </button>
+                </div>
+              </form>
+            </div>
+          ) : (
+            <>
+              {activeTab === 'overview' && (
             <OverviewView
               summary={summary}
               heatmap={heatmap}
@@ -305,6 +378,8 @@ export default function App() {
               tz={tz}
               onSelectCell={setSelectedCellId}
             />
+          )}
+            </>
           )}
         </main>
       </div>
