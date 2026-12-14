@@ -6,7 +6,6 @@ import {
   getSummary,
   runBenchmarkCompare,
 } from './api.js';
-import AnswersView from './components/AnswersView.jsx';
 import CellDetailModal from './components/CellDetailModal.jsx';
 import HeatmapView from './components/HeatmapView.jsx';
 import IncidentsView from './components/IncidentsView.jsx';
@@ -21,7 +20,6 @@ const NAV_ITEMS = [
   { id: 'incidents', label: 'Incidents' },
   { id: 'sleeping', label: 'Sleeping Cells' },
   { id: 'pipeline', label: 'Pipeline & Performance' },
-  { id: 'answers', label: 'Assessment Answers' },
 ];
 
 function NavIcon({ id }) {
@@ -307,10 +305,6 @@ export default function App() {
               tz={tz}
               onSelectCell={setSelectedCellId}
             />
-          )}
-
-          {activeTab === 'answers' && (
-            <AnswersView summary={summary} />
           )}
         </main>
       </div>
