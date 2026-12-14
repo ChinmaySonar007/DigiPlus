@@ -82,6 +82,10 @@ function processLine(line) {
   }
 
   const seq = Number(line.slice(0, p1));
+  if (!Number.isFinite(seq) || seq < 0) {
+    malformedRows++;
+    return;
+  }
   const tsStr = line.slice(p1 + 1, p2);
   const cellId = line.slice(p2 + 1, p3);
   const dlStr = line.slice(p3 + 1, p4);

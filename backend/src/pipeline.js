@@ -685,32 +685,40 @@ export function saveStoreSnapshot(store, cachePath = BASELINE_CACHE_PATH) {
 
 export function loadStoreSnapshot(cachePath = BASELINE_CACHE_PATH) {
   if (!fs.existsSync(cachePath)) return null;
-  const buf = fs.readFileSync(cachePath);
-  const headerLen = buf.readUInt32LE(0);
-  const header = JSON.parse(buf.subarray(4, 4 + headerLen).toString('utf8'));
-  const { cellCount, slotCount, meta } = header;
+  try {
+    const buf = fs.readFileSync(cachePath);
+    if (buf.length < 8) return null;
+    const headerLen = buf.readUInt32LE(0);
+    const header = JSON.parse(buf.subarray(4, 4 + headerLen).toString('utf8'));
+    const { cellCount, slotCount, meta } = header;
 
-  let offset = 4 + headerLen;
-  const readTyped = (TypedArr) => {
-    const byteLen = slotCount * TypedArr.BYTES_PER_ELEMENT;
-    const out = new TypedArr(slotCount);
-    Buffer.from(out.buffer).set(buf.subarray(offset, offset + byteLen));
-    offset += byteLen;
-    return out;
-  };
+    let offset = 4 + headerLen;
+    const readTyped = (TypedArr) => {
+      const byteLen = slotCount * TypedArr.BYTES_PER_ELEMENT;
+      if (offset + byteLen > buf.length) {
+        throw new Error('Truncated snapshot cache');
+      }
+      const out = new TypedArr(slotCount);
+      Buffer.from(out.buffer).set(buf.subarray(offset, offset + byteLen));
+      offset += byteLen;
+      return out;
+    };
 
-  return {
-    cellCount,
-    slotCount,
-    masterIngestSeq: readTyped(Float64Array),
-    masterDlBytes: readTyped(Float64Array),
-    masterPrbRaw: readTyped(Float64Array),
-    masterRrcConn: readTyped(Int32Array),
-    masterDropCalls: readTyped(Int32Array),
-    masterCallAttempts: readTyped(Int32Array),
-    masterAvailSec: readTyped(Int16Array),
-    meta,
-  };
+    return {
+      cellCount,
+      slotCount,
+      masterIngestSeq: readTyped(Float64Array),
+      masterDlBytes: readTyped(Float64Array),
+      masterPrbRaw: readTyped(Float64Array),
+      masterRrcConn: readTyped(Int32Array),
+      masterDropCalls: readTyped(Int32Array),
+      masterCallAttempts: readTyped(Int32Array),
+      masterAvailSec: readTyped(Int16Array),
+      meta,
+    };
+  } catch {
+    return null;
+  }
 }
 
 /**
