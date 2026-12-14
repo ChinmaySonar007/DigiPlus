@@ -1,0 +1,14 @@
+{
+  "name": "noc-8061-network-console",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Streaming 5-min mobile network KPI pipeline, incident/sleeping-cell detector, and NOC console",
+  "scripts": {
+    "pipeline": "node backend/src/benchmark.js",
+    "benchmark": "node backend/src/benchmark.js --compare",
+    "start": "node backend/src/server.js",
+    "frontend:install": "npm --prefix frontend install",
+    "frontend:dev": "npm --prefix frontend run dev",
+    "frontend:build": "npm --prefix frontend run build"
+  }
+}
