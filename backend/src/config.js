@@ -5,11 +5,12 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 export const ROOT_DIR = path.resolve(__dirname, '../..');
-export const KPI_CSV_PATH = path.join(ROOT_DIR, 'kpi_5min.csv');
-export const LATE_KPI_CSV_PATH = path.join(ROOT_DIR, 'kpi_late.csv');
-export const CELLS_CSV_PATH = path.join(ROOT_DIR, 'cells.csv');
-export const MAINTENANCE_CSV_PATH = path.join(ROOT_DIR, 'maintenance.csv');
-export const CACHE_DIR = path.join(ROOT_DIR, '.cache');
+export const DATA_DIR = process.env.DATA_DIR ? path.resolve(process.env.DATA_DIR) : ROOT_DIR;
+export const KPI_CSV_PATH = process.env.KPI_CSV_PATH || path.join(DATA_DIR, 'kpi_5min.csv');
+export const LATE_KPI_CSV_PATH = process.env.LATE_KPI_CSV_PATH || path.join(DATA_DIR, 'kpi_late.csv');
+export const CELLS_CSV_PATH = process.env.CELLS_CSV_PATH || path.join(DATA_DIR, 'cells.csv');
+export const MAINTENANCE_CSV_PATH = process.env.MAINTENANCE_CSV_PATH || path.join(DATA_DIR, 'maintenance.csv');
+export const CACHE_DIR = process.env.CACHE_DIR || path.join(DATA_DIR, '.cache');
 export const BASELINE_CACHE_PATH = path.join(CACHE_DIR, 'baseline-store.bin');
 export const FRONTEND_DIST_DIR = path.join(ROOT_DIR, 'frontend', 'dist');
 

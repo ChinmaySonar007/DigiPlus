@@ -380,8 +380,9 @@ async function start() {
     });
   });
 
-  server.listen(DEFAULT_PORT, () => {
-    console.log(`API server listening on http://localhost:${DEFAULT_PORT}`);
+  const host = process.env.HOST || '0.0.0.0';
+  server.listen(DEFAULT_PORT, host, () => {
+    console.log(`API server listening on http://${host}:${DEFAULT_PORT}`);
   });
 }
 

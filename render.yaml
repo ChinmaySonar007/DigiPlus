@@ -1,0 +1,15 @@
+services:
+  - type: web
+    name: towerwatch-noc-8061
+    runtime: node
+    plan: starter
+    buildCommand: npm run build
+    startCommand: npm start
+    healthCheckPath: /api/health
+    envVars:
+      - key: DATA_DIR
+        value: /data
+    disk:
+      name: towerwatch-data
+      mountPath: /data
+      sizeGB: 1

@@ -1,5 +1,12 @@
+const API_BASE = (import.meta.env.VITE_API_BASE_URL || '').replace(/\/$/, '');
+
 async function fetchJson(url, options) {
-  const res = await fetch(url, options);
+  const res = await fetch(`${API_BASE}${url}`, options);
+  const data = await fetchJsonParse(res);
+  return data;
+}
+
+async function fetchJsonParse(res) {
   const data = await res.json();
   if (!res.ok) {
     throw new Error(data.error || `HTTP ${res.status}`);
