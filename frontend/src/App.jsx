@@ -53,7 +53,7 @@ export default function App() {
       <header className="top-bar">
         <div>
           <div className="title-row">
-            <h1>Mobile Network Shift Console</h1>
+            <h1>TowerWatch · Mobile Network Shift Console</h1>
             <span className="ref-pill mono">
               handover_ref: {summary?.handover_ref || 'NOC-8061'}
             </span>

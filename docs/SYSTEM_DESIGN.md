@@ -1,4 +1,4 @@
-# System Design — NOC-8061 Mobile Network Shift Console
+# System Design — TowerWatch (NOC-8061)
 
 This document describes the architecture, module responsibilities, in-memory binary storage, and frontend HUD design.
 
