@@ -2,6 +2,8 @@ import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
 import {
+  BASELINE_CACHE_PATH,
+  CELLS_CSV_PATH,
   DAY2_START_SLOT,
   DEFAULT_PORT,
   DEFAULT_WORKERS,
@@ -9,13 +11,22 @@ import {
   FRONTEND_DIST_DIR,
   HANDOVER_REF,
   INTERVAL_MS,
+  LATE_KPI_CSV_PATH,
+  MAINTENANCE_CSV_PATH,
+  MIN_INCIDENT_INTERVALS,
   TOTAL_INTERVALS,
   VENDOR_PRB_MULTIPLIER,
 } from './config.js';
-import { formatUtcIso } from './loaders.js';
-import { runPipeline } from './pipeline.js';
+import { formatUtcIso, loadCells, loadMaintenanceWindows } from './loaders.js';
+import {
+  applyLateFeed,
+  loadStoreSnapshot,
+  recomputeFromStore,
+  runPipeline,
+} from './pipeline.js';
 
 let pipelineState = null;
+let baselineAnswers = null;
 let benchmarkCache = null;
 
 const MIME_TYPES = {
@@ -129,6 +140,8 @@ async function handleRequest(req, res) {
       status: 'ok',
       ready: Boolean(pipelineState),
       workers: DEFAULT_WORKERS,
+      minIncidentIntervals: pipelineState?.summary?.minIncidentIntervals ?? MIN_INCIDENT_INTERVALS,
+      lateApplied: Boolean(pipelineState?.summary?.lateIngest?.applied),
     });
     return;
   }
@@ -141,7 +154,40 @@ async function handleRequest(req, res) {
   if (pathname === '/api/summary') {
     sendJson(res, 200, {
       ...pipelineState.summary,
+      baselineAnswers,
       benchmark: benchmarkCache,
+    });
+    return;
+  }
+
+  if (pathname === '/api/apply-late' && req.method === 'POST') {
+    if (!fs.existsSync(LATE_KPI_CSV_PATH)) {
+      sendJson(res, 404, { error: 'kpi_late.csv not found in workspace root' });
+      return;
+    }
+    if (pipelineState.summary?.lateIngest?.applied) {
+      sendJson(res, 200, {
+        alreadyApplied: true,
+        ...pipelineState.summary,
+        baselineAnswers,
+      });
+      return;
+    }
+    const store = pipelineState._rawStore;
+    pipelineState = await applyLateFeed({
+      store,
+      cells: store.cells,
+      cellIndexById: store.cellIndexById,
+      maintenanceWindows: store.maintenanceWindows,
+      maintenanceBySite: store.maintenanceBySite,
+      lateKpiPath: LATE_KPI_CSV_PATH,
+      workerCount: DEFAULT_WORKERS,
+      minIncidentIntervals: MIN_INCIDENT_INTERVALS,
+    });
+    sendJson(res, 200, {
+      alreadyApplied: false,
+      ...pipelineState.summary,
+      baselineAnswers,
     });
     return;
   }
@@ -161,6 +207,7 @@ async function handleRequest(req, res) {
 
     sendJson(res, 200, {
       count: list.length,
+      minIncidentIntervals: pipelineState.summary.minIncidentIntervals,
       plannedCount: list.filter((i) => i.planned).length,
       unplannedCount: list.filter((i) => !i.planned).length,
       incidents: list,
@@ -245,8 +292,8 @@ async function handleRequest(req, res) {
       sendJson(res, 200, benchmarkCache);
       return;
     }
-    const r1 = await runPipeline({ workerCount: 1 });
-    const r4 = await runPipeline({ workerCount: 4 });
+    const r1 = await runPipeline({ workerCount: 1, saveSnapshot: false });
+    const r4 = await runPipeline({ workerCount: 4, saveSnapshot: false });
     benchmarkCache = {
       oneWorker: r1.summary.performance,
       fourWorkers: r4.summary.performance,
@@ -271,12 +318,56 @@ async function handleRequest(req, res) {
 }
 
 async function start() {
-  console.log(`Starting NOC-8061 streaming pipeline (${DEFAULT_WORKERS} workers)...`);
-  pipelineState = await runPipeline({ workerCount: DEFAULT_WORKERS });
-  const { answers, performance: perf } = pipelineState.summary;
+  const cachedStore = loadStoreSnapshot(BASELINE_CACHE_PATH);
+  if (cachedStore) {
+    console.log('Loaded baseline snapshot from .cache/baseline-store.bin (skipped re-reading kpi_5min.csv)...');
+    const { cells, cellIndexById } = loadCells(CELLS_CSV_PATH);
+    const { windows: maintenanceWindows, bySite: maintenanceBySite } =
+      loadMaintenanceWindows(MAINTENANCE_CSV_PATH);
+    pipelineState = recomputeFromStore({
+      store: cachedStore,
+      cells,
+      cellIndexById,
+      maintenanceWindows,
+      maintenanceBySite,
+      minIncidentIntervals: 2,
+      workerCount: DEFAULT_WORKERS,
+    });
+  } else {
+    console.log(`Starting NOC-8061 streaming pipeline (${DEFAULT_WORKERS} workers)...`);
+    pipelineState = await runPipeline({
+      workerCount: DEFAULT_WORKERS,
+      minIncidentIntervals: 2,
+      saveSnapshot: true,
+    });
+  }
+
+  baselineAnswers = { ...pipelineState.summary.answers };
+
+  if (fs.existsSync(LATE_KPI_CSV_PATH)) {
+    console.log('Applying incremental change request (kpi_late.csv + 3-interval incident rule)...');
+    const store = pipelineState._rawStore;
+    pipelineState = await applyLateFeed({
+      store,
+      cells: store.cells,
+      cellIndexById: store.cellIndexById,
+      maintenanceWindows: store.maintenanceWindows,
+      maintenanceBySite: store.maintenanceBySite,
+      lateKpiPath: LATE_KPI_CSV_PATH,
+      workerCount: DEFAULT_WORKERS,
+      minIncidentIntervals: MIN_INCIDENT_INTERVALS,
+    });
+  }
+
+  const { answers, performance: perf, lateIngest } = pipelineState.summary;
   console.log(
-    `Pipeline ready in ${perf.durationMs} ms (${perf.rowsPerSec.toLocaleString()} rows/sec) | A1=${answers.A1_clean_readings}, A2=${answers.A2_total_traffic_gb} GB, A3=${answers.A3_unplanned_incidents}, A4=${answers.A4_mean_prb_pct}%, A5=${answers.A5_sleeping_cells || 'none'}`
+    `Ready (${perf.durationMs} ms) | Baseline A1=${baselineAnswers.A1_clean_readings}, A2=${baselineAnswers.A2_total_traffic_gb} GB, A3=${baselineAnswers.A3_unplanned_incidents}, A4=${baselineAnswers.A4_mean_prb_pct}%, A5=${baselineAnswers.A5_sleeping_cells}`
   );
+  if (lateIngest?.applied) {
+    console.log(
+      `Change Request Applied (${lateIngest.rowsRead} late rows, ${lateIngest.gapsFilled} gaps filled, ${lateIngest.readingsReplaced} replaced) | A6=${answers.A6_total_traffic_gb} GB, A7=${answers.A7_unplanned_incidents}`
+    );
+  }
 
   const server = http.createServer((req, res) => {
     handleRequest(req, res).catch((err) => {

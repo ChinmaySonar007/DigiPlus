@@ -8,6 +8,7 @@ import {
 } from './api.js';
 import CellDetailModal from './components/CellDetailModal.jsx';
 import HeatmapView from './components/HeatmapView.jsx';
+import HudSidebar from './components/HudSidebar.jsx';
 import IncidentsView from './components/IncidentsView.jsx';
 import SleepingView from './components/SleepingView.jsx';
 import SummaryCards from './components/SummaryCards.jsx';
@@ -89,17 +90,23 @@ export default function App() {
 
       {error && <div className="error-banner">API Error: {error}</div>}
 
-      <SummaryCards
-        summary={summary}
-        benchmark={benchmark}
-        benchmarkLoading={benchmarkLoading}
-        onRunBenchmark={handleRunBenchmark}
-        onSelectCell={setSelectedCellId}
-      />
+      <SummaryCards summary={summary} onSelectCell={setSelectedCellId} />
 
       <main className="main-content">
         {activeTab === 'heatmap' && (
-          <HeatmapView heatmap={heatmap} onSelectCell={setSelectedCellId} />
+          <div className="hud-workspace">
+            <HeatmapView heatmap={heatmap} onSelectCell={setSelectedCellId} />
+            <HudSidebar
+              summary={summary}
+              incidentsData={incidentsData}
+              sleepingData={sleepingData}
+              benchmark={benchmark}
+              benchmarkLoading={benchmarkLoading}
+              onRunBenchmark={handleRunBenchmark}
+              onSelectCell={setSelectedCellId}
+              onOpenTab={setActiveTab}
+            />
+          </div>
         )}
         {activeTab === 'incidents' && (
           <IncidentsView

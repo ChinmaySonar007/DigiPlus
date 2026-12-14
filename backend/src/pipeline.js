@@ -1,7 +1,10 @@
 import fs from 'node:fs';
+import path from 'node:path';
 import readline from 'node:readline';
 import { Worker } from 'node:worker_threads';
 import {
+  BASELINE_CACHE_PATH,
+  CACHE_DIR,
   CELLS_CSV_PATH,
   DEFAULT_WORKERS,
   FEED_START_MS,
@@ -9,6 +12,7 @@ import {
   INTERVAL_MS,
   KPI_CSV_PATH,
   MAINTENANCE_CSV_PATH,
+  MIN_INCIDENT_INTERVALS,
   STREAM_BATCH_SIZE,
   TOTAL_INTERVALS,
   VENDOR_PRB_MULTIPLIER,
@@ -18,27 +22,56 @@ import { detectSleepingCells } from './sleeping.js';
 
 const WORKER_URL = new URL('./worker.js', import.meta.url);
 
-/**
- * Stream kpi_5min.csv row by row into N worker_threads, merge deduplicated
- * slots by highest ingest_seq (R1), and compute R2–R7 + sleeping-cell detection.
- */
-export async function runPipeline({
-  workerCount = DEFAULT_WORKERS,
-  kpiPath = KPI_CSV_PATH,
-  cellsPath = CELLS_CSV_PATH,
-  maintenancePath = MAINTENANCE_CSV_PATH,
-} = {}) {
-  const t0 = performance.now();
-
-  const { cells, cellIndexById } = loadCells(cellsPath);
-  const { windows: maintenanceWindows, bySite: maintenanceBySite } =
-    loadMaintenanceWindows(maintenancePath);
-
-  const cellCount = cells.length;
+export function createEmptyStore(cellCount) {
   const slotCount = cellCount * TOTAL_INTERVALS;
+  const masterIngestSeq = new Float64Array(slotCount);
+  masterIngestSeq.fill(-1);
+  const masterDlBytes = new Float64Array(slotCount);
+  masterDlBytes.fill(NaN);
+  const masterPrbRaw = new Float64Array(slotCount);
+  masterPrbRaw.fill(NaN);
+
+  return {
+    cellCount,
+    slotCount,
+    masterIngestSeq,
+    masterDlBytes,
+    masterPrbRaw,
+    masterRrcConn: new Int32Array(slotCount),
+    masterDropCalls: new Int32Array(slotCount),
+    masterCallAttempts: new Int32Array(slotCount),
+    masterAvailSec: new Int16Array(slotCount),
+    meta: {
+      rawRowsRead: 0,
+      workerLocalDupes: 0,
+      crossWorkerDupes: 0,
+      unknownCellRows: 0,
+      outOfWindowRows: 0,
+      malformedRows: 0,
+      maxOutOfOrderMs: 0,
+      lateRowsRead: 0,
+      lateGapsFilled: 0,
+      lateReadingsReplaced: 0,
+      lateIgnoredOlderSeq: 0,
+    },
+  };
+}
+
+/**
+ * Stream a CSV file row-by-row into N worker_threads and merge into `store`
+ * using R1 (highest ingest_seq wins). Never loads the full CSV into memory.
+ */
+export async function streamCsvIntoStore({
+  csvPath,
+  cellIndexById,
+  store,
+  workerCount = DEFAULT_WORKERS,
+  isLateFeed = false,
+}) {
+  const t0 = performance.now();
+  const { cellCount, slotCount } = store;
   const cellIndexEntries = Array.from(cellIndexById.entries());
 
-  // Spawn worker pool
   const workers = [];
   let inFlight = 0;
   let ackWaiter = null;
@@ -81,8 +114,7 @@ export async function runPipeline({
     workers.push(worker);
   }
 
-  // Stream kpi_5min.csv row by row without loading the file into memory
-  const stream = fs.createReadStream(kpiPath, {
+  const stream = fs.createReadStream(csvPath, {
     encoding: 'utf8',
     highWaterMark: 64 * 1024,
   });
@@ -131,34 +163,20 @@ export async function runPipeline({
   const workerResults = await Promise.all(resultPromises);
   await Promise.all(workers.map((w) => w.terminate()));
 
-  // Reduce / Merge across workers (R1: highest ingest_seq wins)
-  const masterIngestSeq = new Float64Array(slotCount);
-  masterIngestSeq.fill(-1);
-  const masterDlBytes = new Float64Array(slotCount);
-  masterDlBytes.fill(NaN);
-  const masterPrbRaw = new Float64Array(slotCount);
-  masterPrbRaw.fill(NaN);
-  const masterRrcConn = new Int32Array(slotCount);
-  const masterDropCalls = new Int32Array(slotCount);
-  const masterCallAttempts = new Int32Array(slotCount);
-  const masterAvailSec = new Int16Array(slotCount);
-
-  let totalRowsProcessed = 0;
-  let unknownCellRows = 0;
-  let outOfWindowRows = 0;
-  let malformedRows = 0;
-  let workerLocalDupes = 0;
-  let crossWorkerDupes = 0;
-  let maxOutOfOrderMs = 0;
+  let batchRowsRead = 0;
+  let gapsFilled = 0;
+  let readingsReplaced = 0;
+  let ignoredOlderSeq = 0;
 
   for (const wr of workerResults) {
-    totalRowsProcessed += wr.stats.rowsProcessed;
-    unknownCellRows += wr.stats.unknownCellRows;
-    outOfWindowRows += wr.stats.outOfWindowRows;
-    malformedRows += wr.stats.malformedRows;
-    workerLocalDupes += wr.stats.localDuplicatesReplaced;
-    if (wr.stats.maxOutOfOrderMs > maxOutOfOrderMs) {
-      maxOutOfOrderMs = wr.stats.maxOutOfOrderMs;
+    batchRowsRead += wr.stats.rowsProcessed;
+    store.meta.rawRowsRead += wr.stats.rowsProcessed;
+    store.meta.unknownCellRows += wr.stats.unknownCellRows;
+    store.meta.outOfWindowRows += wr.stats.outOfWindowRows;
+    store.meta.malformedRows += wr.stats.malformedRows;
+    store.meta.workerLocalDupes += wr.stats.localDuplicatesReplaced;
+    if (wr.stats.maxOutOfOrderMs > store.meta.maxOutOfOrderMs) {
+      store.meta.maxOutOfOrderMs = wr.stats.maxOutOfOrderMs;
     }
 
     const wSeq = new Float64Array(wr.ingestSeq);
@@ -172,21 +190,77 @@ export async function runPipeline({
     for (let k = 0; k < slotCount; k++) {
       const seq = wSeq[k];
       if (seq < 0) continue;
-      if (masterIngestSeq[k] >= 0) {
-        crossWorkerDupes++;
-        if (seq <= masterIngestSeq[k]) continue;
+
+      const hadPrior = store.masterIngestSeq[k] >= 0;
+      if (hadPrior) {
+        if (!isLateFeed) store.meta.crossWorkerDupes++;
+        if (seq <= store.masterIngestSeq[k]) {
+          if (isLateFeed) ignoredOlderSeq++;
+          continue;
+        }
+        if (isLateFeed) readingsReplaced++;
+      } else if (isLateFeed) {
+        gapsFilled++;
       }
-      masterIngestSeq[k] = seq;
-      masterDlBytes[k] = wDl[k];
-      masterPrbRaw[k] = wPrb[k];
-      masterRrcConn[k] = wRrc[k];
-      masterDropCalls[k] = wDrop[k];
-      masterCallAttempts[k] = wAtt[k];
-      masterAvailSec[k] = wAvail[k];
+
+      store.masterIngestSeq[k] = seq;
+      store.masterDlBytes[k] = wDl[k];
+      store.masterPrbRaw[k] = wPrb[k];
+      store.masterRrcConn[k] = wRrc[k];
+      store.masterDropCalls[k] = wDrop[k];
+      store.masterCallAttempts[k] = wAtt[k];
+      store.masterAvailSec[k] = wAvail[k];
     }
   }
 
-  // Per-cell sequential metrics: R3 traffic, R4/R5 down runs, R7 PRB
+  if (isLateFeed) {
+    store.meta.lateRowsRead += batchRowsRead;
+    store.meta.lateGapsFilled += gapsFilled;
+    store.meta.lateReadingsReplaced += readingsReplaced;
+    store.meta.lateIgnoredOlderSeq += ignoredOlderSeq;
+  }
+
+  const durationMs = performance.now() - t0;
+  return {
+    rowsRead: batchRowsRead,
+    gapsFilled,
+    readingsReplaced,
+    ignoredOlderSeq,
+    durationMs: Number(durationMs.toFixed(1)),
+    rowsPerSec: batchRowsRead > 0 ? Math.round(batchRowsRead / (durationMs / 1000)) : 0,
+  };
+}
+
+/**
+ * Recompute all KPIs (R3–R7), site-merged incidents, sleeping cells, and heatmap
+ * directly from the in-memory `store` without re-reading kpi_5min.csv.
+ */
+export function recomputeFromStore({
+  store,
+  cells,
+  cellIndexById,
+  maintenanceWindows,
+  maintenanceBySite,
+  minIncidentIntervals = MIN_INCIDENT_INTERVALS,
+  workerCount = DEFAULT_WORKERS,
+  streamDurationMs = 0,
+  streamRowsRead = store.meta.rawRowsRead,
+  lateIngest = null,
+}) {
+  const t0 = performance.now();
+  const {
+    cellCount,
+    slotCount,
+    masterIngestSeq,
+    masterDlBytes,
+    masterPrbRaw,
+    masterRrcConn,
+    masterDropCalls,
+    masterCallAttempts,
+    masterAvailSec,
+    meta,
+  } = store;
+
   const slotTrafficBytes = new Float64Array(slotCount);
   let cleanReadings = 0;
   let totalTrafficBytes = 0;
@@ -196,7 +270,7 @@ export async function runPipeline({
   let prbOutOfRangeCount = 0;
   let prbSum = 0;
   let prbCount = 0;
-  let singleDownIntervals = 0;
+  let shortDownIntervalsExcluded = 0;
   let totalDownIntervals = 0;
   let decommReadingsAfterCutoff = 0;
 
@@ -304,7 +378,7 @@ export async function runPipeline({
         if (downRunStart === -1) downRunStart = s;
       } else if (downRunStart !== -1) {
         const len = s - downRunStart;
-        if (len >= 2) {
+        if (len >= minIncidentIntervals) {
           if (!siteOutages.has(cell.site_id)) siteOutages.set(cell.site_id, []);
           siteOutages.get(cell.site_id).push({
             cellIdx: c,
@@ -317,7 +391,7 @@ export async function runPipeline({
             endSlot: s - 1,
           });
         } else {
-          singleDownIntervals++;
+          shortDownIntervalsExcluded += len;
         }
         downRunStart = -1;
       }
@@ -325,7 +399,7 @@ export async function runPipeline({
 
     if (downRunStart !== -1) {
       const len = TOTAL_INTERVALS - downRunStart;
-      if (len >= 2) {
+      if (len >= minIncidentIntervals) {
         if (!siteOutages.has(cell.site_id)) siteOutages.set(cell.site_id, []);
         siteOutages.get(cell.site_id).push({
           cellIdx: c,
@@ -338,7 +412,7 @@ export async function runPipeline({
           endSlot: TOTAL_INTERVALS - 1,
         });
       } else {
-        singleDownIntervals++;
+        shortDownIntervalsExcluded += len;
       }
     }
 
@@ -433,7 +507,6 @@ export async function runPipeline({
   const unplannedIncidents = incidents.filter((i) => !i.planned);
   const plannedIncidents = incidents.filter((i) => i.planned);
 
-  // Sleeping cells (Day 2)
   const sleeping = detectSleepingCells({
     cells,
     masterIngestSeq,
@@ -444,8 +517,6 @@ export async function runPipeline({
     slotTrafficBytes,
   });
 
-  // Build compact 480x576 heatmap strings:
-  // '0'=ok, '1'=unplanned_down, '2'=missing, '3'=planned_down, '4'=sleeping, '5'=decommissioned
   const plannedCellSlots = new Set();
   for (const inc of plannedIncidents) {
     for (const co of inc.cellOutages) {
@@ -495,8 +566,10 @@ export async function runPipeline({
     cellSummaries[c].isSleeping = sleepingSet.has(cell.cell_id);
   }
 
-  const durationMs = performance.now() - t0;
-  const rowsPerSec = Math.round(totalRowsProcessed / (durationMs / 1000));
+  const recomputeMs = performance.now() - t0;
+  const totalDurationMs = streamDurationMs + recomputeMs;
+  const rowsPerSec =
+    totalDurationMs > 0 ? Math.round(streamRowsRead / (totalDurationMs / 1000)) : 0;
   const mem = process.memoryUsage();
 
   const totalTrafficGB = totalTrafficBytes / GB_DIVISOR;
@@ -518,42 +591,51 @@ export async function runPipeline({
 
   return {
     summary: {
+      minIncidentIntervals,
       answers: {
         A1_clean_readings: cleanReadings,
         A2_total_traffic_gb: totalTrafficGB.toFixed(2),
         A3_unplanned_incidents: unplannedIncidents.length,
         A4_mean_prb_pct: meanPrbPct.toFixed(2),
         A5_sleeping_cells: sleeping.suspects.map((s) => s.cell_id).join(','),
+        ...(lateIngest
+          ? {
+              A6_total_traffic_gb: totalTrafficGB.toFixed(2),
+              A7_unplanned_incidents: unplannedIncidents.length,
+            }
+          : {}),
       },
+      lateIngest,
       counts: {
-        rawRowsRead: totalRowsProcessed,
+        rawRowsRead: meta.rawRowsRead,
         cleanReadings,
-        duplicatesRemoved: totalRowsProcessed - cleanReadings,
-        workerLocalDupes,
-        crossWorkerDupes,
-        unknownCellRows,
-        outOfWindowRows,
-        malformedRows,
+        duplicatesRemoved: meta.rawRowsRead - cleanReadings,
+        workerLocalDupes: meta.workerLocalDupes,
+        crossWorkerDupes: meta.crossWorkerDupes,
+        unknownCellRows: meta.unknownCellRows,
+        outOfWindowRows: meta.outOfWindowRows,
+        malformedRows: meta.malformedRows,
         totalCells: cellCount,
         totalIntervals: TOTAL_INTERVALS,
         missingIntervals: cellCount * TOTAL_INTERVALS - cleanReadings,
         totalIncidents: incidents.length,
         unplannedIncidents: unplannedIncidents.length,
         plannedIncidents: plannedIncidents.length,
-        singleDownIntervalsExcluded: singleDownIntervals,
+        shortDownIntervalsExcluded,
         totalDownIntervals,
         counterRestarts: restartCount,
         emptyDlBytesCount,
         emptyPrbCount,
         prbOutOfRangeCount,
         decommReadingsAfterCutoff,
-        maxOutOfOrderMinutes: Number((maxOutOfOrderMs / 60_000).toFixed(1)),
+        maxOutOfOrderMinutes: Number((meta.maxOutOfOrderMs / 60_000).toFixed(1)),
       },
       maintenanceWindows,
       vendorPrbAudit: vendorAuditFormatted,
       performance: {
         workers: workerCount,
-        durationMs: Number(durationMs.toFixed(1)),
+        durationMs: Number(totalDurationMs.toFixed(1)),
+        recomputeMs: Number(recomputeMs.toFixed(1)),
         rowsPerSec,
         rssMB: Number((mem.rss / (1024 * 1024)).toFixed(1)),
         heapUsedMB: Number((mem.heapUsed / (1024 * 1024)).toFixed(1)),
@@ -563,18 +645,152 @@ export async function runPipeline({
     cells: cellSummaries,
     heatmapRows,
     sleeping,
-    // Keep typed buffers for /api/cell/:cellId inspection
     _rawStore: {
+      ...store,
       cellIndexById,
       cells,
-      masterIngestSeq,
-      masterDlBytes,
-      masterPrbRaw,
-      masterRrcConn,
-      masterDropCalls,
-      masterCallAttempts,
-      masterAvailSec,
+      maintenanceWindows,
+      maintenanceBySite,
       slotTrafficBytes,
     },
   };
+}
+
+/**
+ * Save deduplicated binary store snapshot so late feeds don't need to re-read kpi_5min.csv.
+ */
+export function saveStoreSnapshot(store, cachePath = BASELINE_CACHE_PATH) {
+  fs.mkdirSync(path.dirname(cachePath), { recursive: true });
+  const headerBuf = Buffer.from(
+    JSON.stringify({ cellCount: store.cellCount, slotCount: store.slotCount, meta: store.meta }),
+    'utf8'
+  );
+  const lenBuf = Buffer.allocUnsafe(4);
+  lenBuf.writeUInt32LE(headerBuf.length, 0);
+
+  const chunks = [
+    lenBuf,
+    headerBuf,
+    Buffer.from(store.masterIngestSeq.buffer, store.masterIngestSeq.byteOffset, store.masterIngestSeq.byteLength),
+    Buffer.from(store.masterDlBytes.buffer, store.masterDlBytes.byteOffset, store.masterDlBytes.byteLength),
+    Buffer.from(store.masterPrbRaw.buffer, store.masterPrbRaw.byteOffset, store.masterPrbRaw.byteLength),
+    Buffer.from(store.masterRrcConn.buffer, store.masterRrcConn.byteOffset, store.masterRrcConn.byteLength),
+    Buffer.from(store.masterDropCalls.buffer, store.masterDropCalls.byteOffset, store.masterDropCalls.byteLength),
+    Buffer.from(store.masterCallAttempts.buffer, store.masterCallAttempts.byteOffset, store.masterCallAttempts.byteLength),
+    Buffer.from(store.masterAvailSec.buffer, store.masterAvailSec.byteOffset, store.masterAvailSec.byteLength),
+  ];
+
+  fs.writeFileSync(cachePath, Buffer.concat(chunks));
+}
+
+export function loadStoreSnapshot(cachePath = BASELINE_CACHE_PATH) {
+  if (!fs.existsSync(cachePath)) return null;
+  const buf = fs.readFileSync(cachePath);
+  const headerLen = buf.readUInt32LE(0);
+  const header = JSON.parse(buf.subarray(4, 4 + headerLen).toString('utf8'));
+  const { cellCount, slotCount, meta } = header;
+
+  let offset = 4 + headerLen;
+  const readTyped = (TypedArr) => {
+    const byteLen = slotCount * TypedArr.BYTES_PER_ELEMENT;
+    const out = new TypedArr(slotCount);
+    Buffer.from(out.buffer).set(buf.subarray(offset, offset + byteLen));
+    offset += byteLen;
+    return out;
+  };
+
+  return {
+    cellCount,
+    slotCount,
+    masterIngestSeq: readTyped(Float64Array),
+    masterDlBytes: readTyped(Float64Array),
+    masterPrbRaw: readTyped(Float64Array),
+    masterRrcConn: readTyped(Int32Array),
+    masterDropCalls: readTyped(Int32Array),
+    masterCallAttempts: readTyped(Int32Array),
+    masterAvailSec: readTyped(Int16Array),
+    meta,
+  };
+}
+
+/**
+ * Full pipeline run on kpi_5min.csv (also writes baseline snapshot cache).
+ */
+export async function runPipeline({
+  workerCount = DEFAULT_WORKERS,
+  kpiPath = KPI_CSV_PATH,
+  cellsPath = CELLS_CSV_PATH,
+  maintenancePath = MAINTENANCE_CSV_PATH,
+  minIncidentIntervals = MIN_INCIDENT_INTERVALS,
+  saveSnapshot = true,
+} = {}) {
+  const { cells, cellIndexById } = loadCells(cellsPath);
+  const { windows: maintenanceWindows, bySite: maintenanceBySite } =
+    loadMaintenanceWindows(maintenancePath);
+
+  const store = createEmptyStore(cells.length);
+  const streamRes = await streamCsvIntoStore({
+    csvPath: kpiPath,
+    cellIndexById,
+    store,
+    workerCount,
+    isLateFeed: false,
+  });
+
+  if (saveSnapshot) {
+    saveStoreSnapshot(store, path.join(CACHE_DIR, 'baseline-store.bin'));
+  }
+
+  return recomputeFromStore({
+    store,
+    cells,
+    cellIndexById,
+    maintenanceWindows,
+    maintenanceBySite,
+    minIncidentIntervals,
+    workerCount,
+    streamDurationMs: streamRes.durationMs,
+    streamRowsRead: streamRes.rowsRead,
+  });
+}
+
+/**
+ * Incremental change-request run: applies kpi_late.csv onto an existing store
+ * (either live in memory or loaded from baseline snapshot) WITHOUT re-reading kpi_5min.csv.
+ */
+export async function applyLateFeed({
+  store,
+  cells,
+  cellIndexById,
+  maintenanceWindows,
+  maintenanceBySite,
+  lateKpiPath,
+  workerCount = DEFAULT_WORKERS,
+  minIncidentIntervals = MIN_INCIDENT_INTERVALS,
+}) {
+  const lateStats = await streamCsvIntoStore({
+    csvPath: lateKpiPath,
+    cellIndexById,
+    store,
+    workerCount,
+    isLateFeed: true,
+  });
+
+  return recomputeFromStore({
+    store,
+    cells,
+    cellIndexById,
+    maintenanceWindows,
+    maintenanceBySite,
+    minIncidentIntervals,
+    workerCount,
+    streamDurationMs: lateStats.durationMs,
+    streamRowsRead: lateStats.rowsRead,
+    lateIngest: {
+      applied: true,
+      reReadFullFeed: false,
+      file: path.basename(lateKpiPath),
+      ...lateStats,
+    },
+  });
 }

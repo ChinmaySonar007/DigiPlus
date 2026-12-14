@@ -41,7 +41,7 @@ export default function IncidentsView({ incidentsData, maintenanceWindows, onSel
         <div>
           <h2>Incidents Log ({filtered.length} shown)</h2>
           <p className="muted">
-            2+ consecutive down intervals per cell (avail_sec = 0), merged across overlapping cells on the same site.
+            {incidentsData?.minIncidentIntervals || 3}+ consecutive down intervals per cell (avail_sec = 0), merged across overlapping cells on the same site.
           </p>
         </div>
         <button

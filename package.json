@@ -5,6 +5,7 @@
   "description": "Streaming 5-min mobile network KPI pipeline, incident/sleeping-cell detector, and NOC console",
   "scripts": {
     "pipeline": "node backend/src/benchmark.js",
+    "late": "node backend/src/benchmark.js --late",
     "benchmark": "node backend/src/benchmark.js --compare",
     "start": "node backend/src/server.js",
     "frontend:install": "npm --prefix frontend install",

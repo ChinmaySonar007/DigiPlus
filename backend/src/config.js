@@ -6,11 +6,15 @@ const __dirname = path.dirname(__filename);
 
 export const ROOT_DIR = path.resolve(__dirname, '../..');
 export const KPI_CSV_PATH = path.join(ROOT_DIR, 'kpi_5min.csv');
+export const LATE_KPI_CSV_PATH = path.join(ROOT_DIR, 'kpi_late.csv');
 export const CELLS_CSV_PATH = path.join(ROOT_DIR, 'cells.csv');
 export const MAINTENANCE_CSV_PATH = path.join(ROOT_DIR, 'maintenance.csv');
+export const CACHE_DIR = path.join(ROOT_DIR, '.cache');
+export const BASELINE_CACHE_PATH = path.join(CACHE_DIR, 'baseline-store.bin');
 export const FRONTEND_DIST_DIR = path.join(ROOT_DIR, 'frontend', 'dist');
 
 export const HANDOVER_REF = 'NOC-8061';
+export const MIN_INCIDENT_INTERVALS = 3; // Change request: 3 consecutive down intervals (was 2)
 
 export const FEED_START_MS = Date.UTC(2026, 11, 7, 0, 0, 0); // 2026-12-07T00:00:00Z
 export const INTERVAL_MS = 5 * 60 * 1000; // 300,000 ms

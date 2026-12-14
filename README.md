@@ -21,6 +21,11 @@ No `npm install` is required for the Node.js backend:
 node backend/src/benchmark.js --compare
 ```
 
+To apply `kpi_late.csv` incrementally using the cached baseline snapshot (`.cache/baseline-store.bin`) **without re-reading `kpi_5min.csv`**:
+```bash
+node backend/src/benchmark.js --late
+```
+
 ### 2. Start the Backend API Server (Port 3001)
 ```bash
 node backend/src/server.js
@@ -61,16 +66,19 @@ Then open `http://localhost:3001`.
 - **Streaming & Memory:** `kpi_5min.csv` is read row-by-row using `fs.createReadStream` (`64 KB` chunks) and `readline` with bounded micro-batches (`500` lines/batch) and backpressure (`maxInFlight = workers * 2`). The full CSV is never loaded into memory.
 - **Multi-Worker Deduplication (`worker_threads`):** Workers parse CSV fields, ASCII UTC timestamps, and perform local **R1** deduplication (highest `ingest_seq` wins) inside compact typed arrays before returning transferable `ArrayBuffer`s to the reducer.
 - **Measured Throughput (`node backend/src/benchmark.js --compare`):**
-  - **1 worker:** `1,255,508 rows/sec` (`221.8 ms`, RSS `98.2 MB`)
-  - **4 workers:** `1,316,763 rows/sec` (`211.5 ms`, RSS `165.2 MB`, `1.05x` speedup)
-  - *Note:* On a ~210–220 ms / 18 MB CSV stream, spawning 4 V8 worker isolates and merging 4 × 276,480 slot buffers adds fixed overhead that limits multi-core scaling to ~1.05x here; on larger multi-million-row feeds, parallel parsing scales further across cores.
+  - **1 worker:** `1,281,695 rows/sec` (`217.3 ms`, RSS `105.7 MB`)
+  - **4 workers:** `1,693,736 rows/sec` (`164.4 ms`, RSS `175.8 MB`, `1.32x` speedup)
+  - *Note:* With 4 workers, parallel CSV parsing and local R1 deduplication scale throughput by `1.32×` even on a ~164 ms / 18 MB stream.
 
 ---
 
 ## Detection Logic Summary
 
-- **R1–R3:** Dedup by highest `ingest_seq` (`272,979` clean readings, `5,500` duplicates removed); max observed out-of-order lag `115 min` (within R2's 2-hour bound); running counter `dl_bytes_total` deltas in time order with `85` counter restarts (`62713.32 GB`).
-- **R4–R6:** Down only when `avail_sec === 0` (`10` single-interval blips excluded); `2+` consecutive down intervals merged across overlapping cells on the same site (`25` incidents total: `8` planned inside IST→UTC maintenance windows, `17` unplanned). One approved maintenance window (`CHG-72947` on `MH6008`) had no outage.
+- **R1–R3:** Dedup by highest `ingest_seq` (`272,979` baseline clean readings, `5,500` duplicates removed); max observed out-of-order lag `115 min` (within R2's 2-hour bound); running counter `dl_bytes_total` deltas in time order with `85` counter restarts (`62713.32 GB` baseline).
+- **R4–R6:** Down only when `avail_sec === 0`. Baseline (`2+` consecutive down intervals): `25` incidents (`8` planned, `17` unplanned). One approved maintenance window (`CHG-72947` on `MH6008`) had no outage.
+- **Change Request (`kpi_late.csv` + `MIN_INCIDENT_INTERVALS = 3`):**
+  - Streamed `kpi_late.csv` (`106` rows in `39.8 ms`, `reReadFullFeed=false`) into the existing master store (`75` gaps filled, `31` readings replaced by higher `ingest_seq`), raising clean readings to `273,054` and total traffic to **`62716.91 GB` (A6)**.
+  - Raising the incident threshold from `2` to `3` consecutive down intervals excluded three 10-minute (2-slot) baseline outages (`MH3750`, `MH4807`, `MH6326`) while `kpi_late.csv` revealed one new 45-minute unplanned outage (`MH2466`), resulting in **`15` unplanned incidents (A7)** (`8` planned unchanged).
 - **Sleeping Cells (Day 2):** Flags cells on Day 2 (`slot >= 288`, excluding decommissioned intervals) with sustained (`>= 12` intervals / `60 min`) `avail_sec > 0` + `traffic == 0` + `rrc_conn == 0`, **only when** the same time-of-day window on Day 1 had active traffic (`day1MeanRrc >= 5` and `>= 5 MB/interval`). This cleanly separates the 4 planted sleeping cells (`MH1416-1,MH1921-3,MH7748-2,MH9004-1`) from normal nighttime-quiet cells such as `MH8315-2`.
 
 ---
