@@ -27,6 +27,7 @@ import {
 
 let pipelineState = null;
 let baselineAnswers = null;
+let baselineCounts = null;
 let benchmarkCache = null;
 
 const MIME_TYPES = {
@@ -155,6 +156,7 @@ async function handleRequest(req, res) {
     sendJson(res, 200, {
       ...pipelineState.summary,
       baselineAnswers,
+      baselineCounts,
       benchmark: benchmarkCache,
     });
     return;
@@ -250,6 +252,7 @@ async function handleRequest(req, res) {
         '3': 'planned_down',
         '4': 'sleeping',
         '5': 'decommissioned',
+        '6': 'partially_available',
       },
       cells: pipelineState.cells.map((c) => ({
         cell_id: c.cell_id,
@@ -343,6 +346,7 @@ async function start() {
   }
 
   baselineAnswers = { ...pipelineState.summary.answers };
+  baselineCounts = { ...pipelineState.summary.counts };
 
   if (fs.existsSync(LATE_KPI_CSV_PATH)) {
     console.log('Applying incremental change request (kpi_late.csv + 3-interval incident rule)...');

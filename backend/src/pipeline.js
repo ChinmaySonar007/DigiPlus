@@ -283,6 +283,21 @@ export function recomputeFromStore({
   const siteOutages = new Map();
   const cellSummaries = [];
 
+  // Hourly network trends (48 hours) and counter-reset event coordinates for UI charts
+  const hourlyTrafficBytes = new Float64Array(48);
+  const hourlyVendorPrbSum = {
+    ALPHA: new Float64Array(48),
+    BRAVO: new Float64Array(48),
+    CHARLIE: new Float64Array(48),
+  };
+  const hourlyVendorPrbCount = {
+    ALPHA: new Int32Array(48),
+    BRAVO: new Int32Array(48),
+    CHARLIE: new Int32Array(48),
+  };
+  const restartEvents = [];
+  let cellIncidentCount = 0;
+
   for (let c = 0; c < cellCount; c++) {
     const cell = cells[c];
     const base = c * TOTAL_INTERVALS;
@@ -334,10 +349,19 @@ export function recomputeFromStore({
             prevDl = dl;
             restartCount++;
             cellRestarts++;
+            restartEvents.push({
+              cell_id: cell.cell_id,
+              site_id: cell.site_id,
+              vendor: cell.vendor,
+              slot: s,
+              tsUtc: formatUtcIso(FEED_START_MS + s * INTERVAL_MS),
+              newBytesMB: Number((dl / 1_000_000).toFixed(2)),
+            });
           }
           slotTrafficBytes[k] = vol;
           cellTrafficBytes += vol;
           totalTrafficBytes += vol;
+          hourlyTrafficBytes[Math.floor(s / 12)] += vol;
         } else {
           emptyDlBytesCount++;
         }
@@ -360,6 +384,11 @@ export function recomputeFromStore({
             prbCount++;
             cellPrbSum += pct;
             cellPrbCount++;
+            const hIdx = Math.floor(s / 12);
+            if (hourlyVendorPrbSum[cell.vendor]) {
+              hourlyVendorPrbSum[cell.vendor][hIdx] += pct;
+              hourlyVendorPrbCount[cell.vendor][hIdx]++;
+            }
           }
         } else {
           emptyPrbCount++;
@@ -379,6 +408,7 @@ export function recomputeFromStore({
       } else if (downRunStart !== -1) {
         const len = s - downRunStart;
         if (len >= minIncidentIntervals) {
+          cellIncidentCount++;
           if (!siteOutages.has(cell.site_id)) siteOutages.set(cell.site_id, []);
           siteOutages.get(cell.site_id).push({
             cellIdx: c,
@@ -400,6 +430,7 @@ export function recomputeFromStore({
     if (downRunStart !== -1) {
       const len = TOTAL_INTERVALS - downRunStart;
       if (len >= minIncidentIntervals) {
+        cellIncidentCount++;
         if (!siteOutages.has(cell.site_id)) siteOutages.set(cell.site_id, []);
         siteOutages.get(cell.site_id).push({
           cellIdx: c,
@@ -558,6 +589,8 @@ export function recomputeFromStore({
         chars[s] = plannedCellSlots.has(k) ? '3' : '1';
       } else if (sleepingCellSlots.has(k)) {
         chars[s] = '4';
+      } else if (masterAvailSec[k] > 0 && masterAvailSec[k] < 300) {
+        chars[s] = '6';
       } else {
         chars[s] = '0';
       }
@@ -619,6 +652,7 @@ export function recomputeFromStore({
         totalIntervals: TOTAL_INTERVALS,
         missingIntervals: cellCount * TOTAL_INTERVALS - cleanReadings,
         totalIncidents: incidents.length,
+        cellIncidents: cellIncidentCount,
         unplannedIncidents: unplannedIncidents.length,
         plannedIncidents: plannedIncidents.length,
         shortDownIntervalsExcluded,
@@ -632,6 +666,26 @@ export function recomputeFromStore({
       },
       maintenanceWindows,
       vendorPrbAudit: vendorAuditFormatted,
+      trends: {
+        hourlyTraffic: Array.from({ length: 48 }, (_, h) => ({
+          hourIndex: h,
+          tsUtc: formatUtcIso(FEED_START_MS + h * 12 * INTERVAL_MS),
+          trafficGB: Number((hourlyTrafficBytes[h] / GB_DIVISOR).toFixed(2)),
+          ALPHA:
+            hourlyVendorPrbCount.ALPHA[h] > 0
+              ? Number((hourlyVendorPrbSum.ALPHA[h] / hourlyVendorPrbCount.ALPHA[h]).toFixed(2))
+              : null,
+          BRAVO:
+            hourlyVendorPrbCount.BRAVO[h] > 0
+              ? Number((hourlyVendorPrbSum.BRAVO[h] / hourlyVendorPrbCount.BRAVO[h]).toFixed(2))
+              : null,
+          CHARLIE:
+            hourlyVendorPrbCount.CHARLIE[h] > 0
+              ? Number((hourlyVendorPrbSum.CHARLIE[h] / hourlyVendorPrbCount.CHARLIE[h]).toFixed(2))
+              : null,
+        })),
+        restartEvents,
+      },
       performance: {
         workers: workerCount,
         durationMs: Number(totalDurationMs.toFixed(1)),
